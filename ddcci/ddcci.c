@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
 /*
  *  DDC/CI sub-bus driver
  *
@@ -11,8 +12,7 @@
  * any later version.
  */
 
-#define pr_fmt(fmt) KBUILD_MODNAME ": " fmt
-#include <asm-generic/fcntl.h>
+#include <linux/fcntl.h>
 #include <linux/cdev.h>
 #include <linux/delay.h>
 #include <linux/device.h>
@@ -20,8 +20,6 @@
 #include <linux/i2c.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
-#include <linux/rwsem.h>
-#include <linux/sem.h>
 #include <linux/slab.h>
 #include <linux/uaccess.h>
 #include <linux/version.h>
@@ -39,14 +37,14 @@ static int autoprobe_addr_count = 5;
 static dev_t ddcci_cdev_first;
 static dev_t ddcci_cdev_next;
 static dev_t ddcci_cdev_end;
-static DEFINE_SEMAPHORE(core_lock);
+static DEFINE_MUTEX(core_lock);
 
 struct bus_type ddcci_bus_type;
 EXPORT_SYMBOL_GPL(ddcci_bus_type);
 
 /* Assert neccessary string array sizes  */
 #ifndef sizeof_field
-# define sizeof_field(t,m) FIELD_SIZEOF(t,m)
+# define sizeof_field(t, m) FIELD_SIZEOF(t, m)
 #endif
 static_assert(sizeof_field(struct ddcci_device, prot) > 8);
 static_assert(sizeof_field(struct ddcci_device, type) > 8);
@@ -58,7 +56,7 @@ static_assert(sizeof_field(struct ddcci_device, module) > 8);
 struct ddcci_bus_drv_data {
 	unsigned long quirks;
 	struct i2c_client *i2c_dev;
-	struct semaphore sem;
+	struct mutex mut;
 	unsigned char recv_buffer[DDCCI_RECV_BUFFER_SIZE];
 };
 
@@ -66,30 +64,31 @@ struct ddcci_bus_drv_data {
 static void ddcci_modalias_clean(char *string, size_t n, char replacement)
 {
 	int i;
+
 	for (i = 0; i < n; ++i) {
 		char c = string[i];
-		if (c == 0) {
+
+		if (c == 0)
 			return;
-		} else if (c < '0' || (c > '9' && c < 'A') || (c > 'Z' && c < 'a') || c > 'z') {
+		else if (isalpha(c))
 			string[i] = replacement;
-		}
 	}
 }
 
 /* Write a message to the DDC/CI bus using i2c_smbus_write_byte() */
 static int __ddcci_write_bytewise(struct i2c_client *client, unsigned char addr,
-				  bool p_flag, const unsigned char * __restrict buf,
+				  bool p_flag, const unsigned char *__restrict buf,
 				  unsigned char len)
 {
 	int ret = 0;
-	unsigned char outer_addr = (unsigned char)(client->addr << 1);
-	unsigned xor = outer_addr; /* initial xor value */
+	unsigned char outer_addr = (unsigned char) (client->addr << 1);
+	unsigned int xor = outer_addr; /* initial xor value */
 
-	/* Consistency checks */
-	if (len > 127)
+	/* Consistency checks, maximum allowed by DDCCI spec */
+	if (len > 32)
 		return -EINVAL;
 
-	/* Special case: sender to 0x6E is always 0x51 */
+	/* Special case: reply to 0x6E is always 0x51 */
 	if (addr == DDCCI_DEFAULT_DEVICE_ADDR) {
 		addr = DDCCI_HOST_ADDR_ODD;
 	} else {
@@ -105,7 +104,7 @@ static int __ddcci_write_bytewise(struct i2c_client *client, unsigned char addr,
 
 	/* second byte: protocol flag and message size */
 	xor ^= ((p_flag << 7) | len);
-	ret = i2c_smbus_write_byte(client, (p_flag << 7)|len);
+	ret = i2c_smbus_write_byte(client, (p_flag << 7) | len);
 	if (ret < 0)
 		return ret;
 
@@ -128,12 +127,12 @@ static int __ddcci_write_block(struct i2c_client *client, unsigned char addr,
 			       unsigned char *sendbuf, bool p_flag,
 			       const unsigned char *data, unsigned char len)
 {
-	unsigned char outer_addr = (unsigned char)(client->addr << 1);
-	unsigned xor = outer_addr;	/* initial xor value */
+	unsigned char outer_addr = (unsigned char) (client->addr << 1);
+	unsigned int xor = outer_addr;	/* initial xor value */
 	unsigned char *ptr = sendbuf;
 
-	/* Consistency checks */
-	if (len > 127)
+	/* Consistency checks, maximum allowed by DDCCI spec */
+	if (len > 32)
 		return -EINVAL;
 
 	/* Special case: sender to 0x6E is always 0x51 */
@@ -149,7 +148,7 @@ static int __ddcci_write_block(struct i2c_client *client, unsigned char addr,
 	*(ptr++) = addr;
 	/* second byte: protocol flag and message size */
 	xor ^= ((p_flag << 7) | len);
-	*(ptr++) = (p_flag << 7)|len;
+	*(ptr++) = (p_flag << 7) | len;
 	/* payload */
 	while (len--) {
 		xor ^= (*data);
@@ -166,7 +165,7 @@ static int __ddcci_write_block(struct i2c_client *client, unsigned char addr,
 /*
  * Write a message to the DDC/CI bus.
  *
- * You must hold the bus semaphore when calling this function.
+ * You must hold the bus mutex when calling this function.
  */
 static int ddcci_write(struct i2c_client *client, unsigned char addr,
 		       bool p_flag, const unsigned char *data,
@@ -230,13 +229,13 @@ static int __ddcci_read(struct i2c_client *client, unsigned char addr,
 	}
 
 	/* validate first byte */
-	if (unlikely(buf[0] != addr)) {
+	if (buf[0] != addr) {
 		ret = (buf[0] == '\0') ? -EAGAIN : -EIO;
 		goto out_err;
 	}
 
 	/* validate second byte (protocol flag) */
-	if (unlikely((buf[1] & 0x80) != (p_flag << 7))) {
+	if ((buf[1] & 0x80) != (p_flag << 7)) {
 		if (!p_flag || !(quirks & DDCCI_QUIRK_NO_PFLAG)) {
 			ret = -EIO;
 			goto out_err;
@@ -245,13 +244,13 @@ static int __ddcci_read(struct i2c_client *client, unsigned char addr,
 
 	/* get and check payload length */
 	payload_len = buf[1] & 0x7F;
-	if (3+payload_len > packet_length)
+	if (3 + payload_len > packet_length)
 		return -EBADMSG;
-	if (3+payload_len > len)
+	if (3 + payload_len > len)
 		return -EMSGSIZE;
 
 	/* calculate checksum */
-	for (i = 0; i < 3+payload_len; i++)
+	for (i = 0; i < 3 + payload_len; i++)
 		xor ^= buf[i];
 
 	/* verify checksum */
@@ -263,7 +262,7 @@ static int __ddcci_read(struct i2c_client *client, unsigned char addr,
 	}
 
 	/* return result */
-	ret = payload_len+3+((quirks & DDCCI_QUIRK_SKIP_FIRST_BYTE)?1:0);
+	ret = payload_len + 3 + ((quirks & DDCCI_QUIRK_SKIP_FIRST_BYTE) ? 1:0);
 
 out_err:
 	return ret;
@@ -272,7 +271,7 @@ out_err:
 /*
  * Read a response from the DDC/CI bus
  *
- * You must hold the bus semaphore when calling this function.
+ * You must hold the bus mutex when calling this function.
  */
 static int ddcci_read(struct i2c_client *client, unsigned char addr,
 		      bool p_flag, unsigned char *buf, unsigned char len)
@@ -339,7 +338,7 @@ static int ddcci_get_caps(struct i2c_client *client, unsigned char addr,
 		msleep(delay);
 		/* read result chunk */
 		result = ddcci_read(client, addr, true, chunkbuf,
-				    (len > 32) ? 35 : len+3);
+				    (len > 32) ? 35 : len + 3);
 		if (result < 0)
 			goto err_free;
 
@@ -357,7 +356,7 @@ static int ddcci_get_caps(struct i2c_client *client, unsigned char addr,
 				result = -EIO;
 				goto err_free;
 			}
-			memcpy(buf, chunkbuf+3, min((unsigned int)result-3, len));
+			memcpy(buf, chunkbuf + 3, min((unsigned int)result - 3, len));
 
 			counter++;
 			/* adjust offset, etc. */
@@ -372,7 +371,7 @@ static int ddcci_get_caps(struct i2c_client *client, unsigned char addr,
 	} while (result > 3 && counter < DDCCI_MAX_CAP_CHUNKS);
 
 	kfree(chunkbuf);
-	return offset+result-3;
+	return offset + result-3;
 err_free:
 	kfree(chunkbuf);
 	return result;
@@ -497,7 +496,7 @@ static int ddcci_identify_device(struct i2c_client *client, unsigned char addr,
 
 	/* get and check payload length */
 	payload_len = buffer[1] & 0x7F;
-	if (3+payload_len > ret) {
+	if (3 + payload_len > ret) {
 		dev_dbg(&client->dev,
 			"[%02x:%02x] identification response: %*ph ...\n",
 			client->addr << 1, addr, ret, buffer);
@@ -512,7 +511,7 @@ static int ddcci_identify_device(struct i2c_client *client, unsigned char addr,
 		client->addr << 1, addr, 3+payload_len, buffer);
 
 	/* calculate checksum */
-	for (i = 0; i < 3+payload_len; i++)
+	for (i = 0; i < 3 + payload_len; i++)
 		xor ^= buffer[i];
 
 	/* verify checksum */
@@ -542,7 +541,6 @@ static int ddcci_identify_device(struct i2c_client *client, unsigned char addr,
 /* Data structure for an open file handle */
 struct ddcci_fp_data {
 	struct ddcci_device *dev;
-	bool exclusive;
 	unsigned char buffer[129];
 };
 
@@ -558,39 +556,9 @@ static int ddcci_cdev_open(struct inode *inode, struct file *filp)
 	if (!fp_data)
 		return -ENOMEM;
 
-	fp_data->exclusive = filp->f_flags & O_EXCL;
-
-	if (fp_data->exclusive) {
-		if (down_write_trylock(&dev->cdev_sem) == 0) {
-			kfree(fp_data);
-			return -EBUSY;
-		}
-	} else {
-		if (down_read_trylock(&dev->cdev_sem) == 0) {
-			kfree(fp_data);
-			return -EBUSY;
-		}
-	}
-
 	fp_data->dev = dev;
 	filp->private_data = fp_data;
 
-	return 0;
-}
-
-/* Called when the character device is closed */
-static int ddcci_cdev_close(struct inode *inode, struct file *filp)
-{
-	struct ddcci_fp_data *fp_data = filp->private_data;
-	struct ddcci_device *dev = fp_data->dev;
-
-	if (fp_data->exclusive)
-		up_write(&dev->cdev_sem);
-	else
-		up_read(&dev->cdev_sem);
-
-	filp->private_data = NULL;
-	kfree(fp_data);
 	return 0;
 }
 
@@ -609,10 +577,10 @@ static ssize_t ddcci_cdev_read(struct file *filp, char __user *buffer,
 
 	/* Lock mutex */
 	if (nonblocking) {
-		if (down_trylock(&dev->bus_drv_data->sem))
+		if (mutex_trylock(&dev->bus_drv_data->mut))
 			return -EAGAIN;
 	} else {
-		if (down_interruptible(&dev->bus_drv_data->sem))
+		if (mutex_lock_interruptible(&dev->bus_drv_data->mut))
 			return -ERESTARTSYS;
 	}
 
@@ -629,7 +597,7 @@ static ssize_t ddcci_cdev_read(struct file *filp, char __user *buffer,
 	}
 
 out:
-	up(&dev->bus_drv_data->sem);
+	mutex_unlock(&dev->bus_drv_data->mut);
 	return ret;
 }
 
@@ -651,10 +619,10 @@ static ssize_t ddcci_cdev_write(struct file *filp, const char __user *buffer,
 
 	/* Lock mutex */
 	if (nonblocking) {
-		if (down_trylock(&dev->bus_drv_data->sem))
+		if (mutex_trylock(&dev->bus_drv_data->mut))
 			return -EAGAIN;
 	} else {
-		if (down_interruptible(&dev->bus_drv_data->sem))
+		if (mutex_lock_interruptible(&dev->bus_drv_data->mut))
 			return -ERESTARTSYS;
 	}
 
@@ -672,12 +640,12 @@ static ssize_t ddcci_cdev_write(struct file *filp, const char __user *buffer,
 
 	if (ret >= 0) {
 		msleep(delay);
-		up(&dev->bus_drv_data->sem);
+		mutex_unlock(&dev->bus_drv_data->mut);
 		return count;
 	}
 
 err_out:
-	up(&dev->bus_drv_data->sem);
+	mutex_unlock(&dev->bus_drv_data->mut);
 	return ret;
 }
 
@@ -692,7 +660,6 @@ static const struct file_operations ddcci_fops = {
 	.read = ddcci_cdev_read,
 	.write = ddcci_cdev_write,
 	.open = ddcci_cdev_open,
-	.release = ddcci_cdev_close,
 	.llseek = ddcci_cdev_seek
 };
 
@@ -738,17 +705,17 @@ static ssize_t ddcci_attr_capabilities_show(struct device *dev,
 	ssize_t ret = -ENOENT;
 	size_t len;
 
-	if (likely(device != NULL)) {
+	if (device != NULL) {
 		len = device->capabilities_len;
-		if (unlikely(len > PAGE_SIZE))
+		if (len > PAGE_SIZE)
 			len = PAGE_SIZE;
 		if (len == 0) {
 			ret = len;
 		} else {
 			memcpy(buf, device->capabilities, len);
-			if (likely(len < PAGE_SIZE)) {
+			if (len < PAGE_SIZE) {
 				buf[len] = '\n';
-				ret = len+1;
+				ret = len + 1;
 			}
 		}
 	}
@@ -763,14 +730,14 @@ static ssize_t ddcci_attr_prot_show(struct device *dev,
 	ssize_t ret = -ENOENT;
 	size_t len;
 
-	if (likely(device != NULL)) {
+	if (device != NULL) {
 		len = strnlen(device->prot, sizeof(device->prot));
 		strncpy(buf, device->prot, PAGE_SIZE);
 		if (len == 0) {
 			ret = len;
-		} else if (likely(len < PAGE_SIZE)) {
+		} else if (len < PAGE_SIZE) {
 			buf[len] = '\n';
-			ret = len+1;
+			ret = len + 1;
 		} else {
 			ret = PAGE_SIZE;
 		}
@@ -785,14 +752,14 @@ static ssize_t ddcci_attr_type_show(struct device *dev,
 	ssize_t ret = -ENOENT;
 	size_t len;
 
-	if (likely(device != NULL)) {
+	if (device != NULL) {
 		len = strnlen(device->type, sizeof(device->type));
 		strncpy(buf, device->type, PAGE_SIZE);
 		if (len == 0) {
 			ret = len;
-		} else if (likely(len < PAGE_SIZE)) {
+		} else if (len < PAGE_SIZE) {
 			buf[len] = '\n';
-			ret = len+1;
+			ret = len + 1;
 		} else {
 			ret = PAGE_SIZE;
 		}
@@ -807,14 +774,14 @@ static ssize_t ddcci_attr_model_show(struct device *dev,
 	ssize_t ret = -ENOENT;
 	size_t len;
 
-	if (likely(device != NULL)) {
+	if (device != NULL) {
 		len = strnlen(device->model, sizeof(device->model));
 		strncpy(buf, device->model, PAGE_SIZE);
 		if (len == 0) {
 			ret = len;
-		} else if (likely(len < PAGE_SIZE)) {
+		} else if (len < PAGE_SIZE) {
 			buf[len] = '\n';
-			ret = len+1;
+			ret = len + 1;
 		} else {
 			ret = PAGE_SIZE;
 		}
@@ -829,12 +796,12 @@ static ssize_t ddcci_attr_vendor_show(struct device *dev,
 	ssize_t ret = -ENOENT;
 	size_t len;
 
-	if (likely(device != NULL)) {
+	if (device != NULL) {
 		len = strnlen(device->vendor, sizeof(device->vendor));
 		strncpy(buf, device->vendor, PAGE_SIZE);
 		if (len == 0) {
 			ret = len;
-		} else if (likely(len < PAGE_SIZE)) {
+		} else if (len < PAGE_SIZE) {
 			buf[len] = '\n';
 			ret = len+1;
 		} else {
@@ -851,14 +818,14 @@ static ssize_t ddcci_attr_module_show(struct device *dev,
 	ssize_t ret = -ENOENT;
 	size_t len;
 
-	if (likely(device != NULL)) {
+	if (device != NULL) {
 		len = strnlen(device->module, sizeof(device->module));
 		strncpy(buf, device->module, PAGE_SIZE);
 		if (len == 0) {
 			ret = len;
-		} else if (likely(len < PAGE_SIZE)) {
+		} else if (len < PAGE_SIZE) {
 			buf[len] = '\n';
-			ret = len+1;
+			ret = len + 1;
 		} else {
 			ret = PAGE_SIZE;
 		}
@@ -872,7 +839,7 @@ static ssize_t ddcci_attr_serial_show(struct device *dev,
 	struct ddcci_device *device = ddcci_verify_device(dev);
 	ssize_t ret = -ENOENT;
 
-	if (likely(device != NULL))
+	if (device != NULL)
 		ret = scnprintf(buf, PAGE_SIZE, "%d\n", device->device_number);
 
 	return ret;
@@ -887,7 +854,7 @@ static ssize_t ddcci_attr_modalias_show(struct device *dev,
 	char vendor[ARRAY_SIZE(device->model)];
 	char module[ARRAY_SIZE(device->model)];
 
-	if (likely(device != NULL)) {
+	if (device != NULL) {
 		memcpy(model, device->model, sizeof(model));
 		memcpy(vendor, device->vendor, sizeof(vendor));
 		memcpy(module, device->module, sizeof(module));
@@ -907,14 +874,14 @@ static ssize_t ddcci_attr_modalias_show(struct device *dev,
 	return ret;
 }
 
-static DEVICE_ATTR(capabilities, S_IRUGO, ddcci_attr_capabilities_show, NULL);
-static DEVICE_ATTR(idProt, S_IRUGO, ddcci_attr_prot_show, NULL);
-static DEVICE_ATTR(idType, S_IRUGO, ddcci_attr_type_show, NULL);
-static DEVICE_ATTR(idModel, S_IRUGO, ddcci_attr_model_show, NULL);
-static DEVICE_ATTR(idVendor, S_IRUGO, ddcci_attr_vendor_show, NULL);
-static DEVICE_ATTR(idModule, S_IRUGO, ddcci_attr_module_show, NULL);
-static DEVICE_ATTR(idSerial, S_IRUGO, ddcci_attr_serial_show, NULL);
-static DEVICE_ATTR(modalias, S_IRUGO, ddcci_attr_modalias_show, NULL);
+static DEVICE_ATTR(capabilities, 0444, ddcci_attr_capabilities_show, NULL);
+static DEVICE_ATTR(idProt, 0444, ddcci_attr_prot_show, NULL);
+static DEVICE_ATTR(idType, 0444, ddcci_attr_type_show, NULL);
+static DEVICE_ATTR(idModel, 0444, ddcci_attr_model_show, NULL);
+static DEVICE_ATTR(idVendor, 0444, ddcci_attr_vendor_show, NULL);
+static DEVICE_ATTR(idModule, 0444, ddcci_attr_module_show, NULL);
+static DEVICE_ATTR(idSerial, 0444, ddcci_attr_serial_show, NULL);
+static DEVICE_ATTR(modalias, 0444, ddcci_attr_modalias_show, NULL);
 
 static struct attribute *ddcci_char_device_attrs[] = {
 	&dev_attr_capabilities.attr,
@@ -995,11 +962,11 @@ static void ddcci_device_release(struct device *dev)
 
 	/* Teardown chardev */
 	if (dev->devt) {
-		down(&core_lock);
+		mutex_lock(&core_lock);
 		if (device->cdev.dev == ddcci_cdev_next-1)
 			ddcci_cdev_next--;
 		cdev_del(&device->cdev);
-		up(&core_lock);
+		mutex_unlock(&core_lock);
 	}
 
 	/* Free capability string */
@@ -1067,14 +1034,14 @@ static struct device_type ddcci_dependent_type = {
  */
 struct ddcci_device *ddcci_verify_device(struct device *dev)
 {
-	if (unlikely(!dev))
+	if (!dev)
 		return NULL;
 	return (dev->type == &ddcci_device_type
 		|| dev->type == &ddcci_dependent_type)
 			? to_ddcci_device(dev)
 			: NULL;
 }
-EXPORT_SYMBOL(ddcci_verify_device);
+EXPORT_SYMBOL_GPL(ddcci_verify_device);
 
 /**
  * ddcci_quirks - Get quirks for DDC/CI device
@@ -1082,13 +1049,13 @@ EXPORT_SYMBOL(ddcci_verify_device);
  */
 unsigned long ddcci_quirks(struct ddcci_device *dev)
 {
-	if (unlikely(WARN_ON(!dev)))
+	if (WARN_ON(!dev))
 		return ~0L;
-	if (unlikely(WARN_ON(!dev->bus_drv_data)))
+	if (WARN_ON(!dev->bus_drv_data))
 		return ~0L;
 	return dev->bus_drv_data->quirks;
 }
-EXPORT_SYMBOL(ddcci_quirks);
+EXPORT_SYMBOL_GPL(ddcci_quirks);
 
 /**
  * ddcci_register_driver - register DDC/CI driver
@@ -1098,10 +1065,6 @@ EXPORT_SYMBOL(ddcci_quirks);
 int ddcci_register_driver(struct module *owner, struct ddcci_driver *driver)
 {
 	int ret;
-
-	/* Can't register until after driver model init */
-	if (unlikely(WARN_ON(!ddcci_bus_type.p)))
-		return -EAGAIN;
 
 	pr_debug("registering driver [%s]\n", driver->driver.name);
 
@@ -1120,7 +1083,7 @@ int ddcci_register_driver(struct module *owner, struct ddcci_driver *driver)
 
 	return 0;
 }
-EXPORT_SYMBOL(ddcci_register_driver);
+EXPORT_SYMBOL_GPL(ddcci_register_driver);
 
 /**
  * ddcci_del_driver - unregister DDC/CI driver
@@ -1131,7 +1094,7 @@ void ddcci_del_driver(struct ddcci_driver *driver)
 	driver_unregister(&driver->driver);
 	pr_debug("driver [%s] unregistered\n", driver->driver.name);
 }
-EXPORT_SYMBOL(ddcci_del_driver);
+EXPORT_SYMBOL_GPL(ddcci_del_driver);
 
 /**
  * ddcci_device_write - Write a message to a DDC/CI device
@@ -1147,15 +1110,15 @@ int ddcci_device_write(struct ddcci_device *dev, bool p_flag,
 {
 	int ret;
 
-	if (down_interruptible(&dev->bus_drv_data->sem))
+	if (mutex_lock_interruptible(&dev->bus_drv_data->mut))
 		return -EAGAIN;
 
 	ret = ddcci_write(dev->bus_drv_data->i2c_dev, dev->inner_addr, p_flag, data, length);
 	msleep(delay);
-	up(&dev->bus_drv_data->sem);
+	mutex_unlock(&dev->bus_drv_data->mut);
 	return ret;
 }
-EXPORT_SYMBOL(ddcci_device_write);
+EXPORT_SYMBOL_GPL(ddcci_device_write);
 
 /**
  * ddcci_device_read - Read a response from a DDC/CI device
@@ -1169,14 +1132,14 @@ int ddcci_device_read(struct ddcci_device *dev, bool p_flag,
 {
 	int ret;
 
-	if (down_interruptible(&dev->bus_drv_data->sem))
+	if (mutex_lock_interruptible(&dev->bus_drv_data->mut))
 		return -EAGAIN;
 
 	ret = ddcci_read(dev->bus_drv_data->i2c_dev, dev->inner_addr, p_flag, buffer, length);
-	up(&dev->bus_drv_data->sem);
+	mutex_unlock(&dev->bus_drv_data->mut);
 	return ret;
 }
-EXPORT_SYMBOL(ddcci_device_read);
+EXPORT_SYMBOL_GPL(ddcci_device_read);
 
 /**
  * ddcci_device_writeread - Write a message to a device and read the response
@@ -1195,7 +1158,7 @@ int ddcci_device_writeread(struct ddcci_device *dev, bool p_flag,
 {
 	int ret;
 
-	if (down_interruptible(&dev->bus_drv_data->sem))
+	if (mutex_lock_interruptible(&dev->bus_drv_data->mut))
 		return -EAGAIN;
 
 	ret = ddcci_write(dev->bus_drv_data->i2c_dev, dev->inner_addr, p_flag, buffer, length);
@@ -1204,10 +1167,10 @@ int ddcci_device_writeread(struct ddcci_device *dev, bool p_flag,
 	msleep(delay);
 	ret = ddcci_read(dev->bus_drv_data->i2c_dev, dev->inner_addr, p_flag, buffer, maxlength);
 err:
-	up(&dev->bus_drv_data->sem);
+	mutex_unlock(&dev->bus_drv_data->mut);
 	return ret;
 }
-EXPORT_SYMBOL(ddcci_device_writeread);
+EXPORT_SYMBOL_GPL(ddcci_device_writeread);
 
 #define IS_ANY_ID(x) (((x)[0] == '\xFF') && ((x)[7] == '\xFF'))
 
@@ -1302,6 +1265,7 @@ struct bus_type ddcci_bus_type = {
 #endif
 };
 
+
 /* Main I2C driver */
 
 /* Get a pointer to the closing parenthesis */
@@ -1322,7 +1286,7 @@ static char *ddcci_capstr_tok(const char *s, int depth)
 			depth--;
 		else
 			break;
-		ptr = end+1;
+		ptr = end + 1;
 	}
 	return end;
 }
@@ -1339,8 +1303,8 @@ static char *ddcci_capstr_tok(const char *s, int depth)
  * If the tag is not found or another error occurs, an ERR_PTR is returned
  * and `length` stays untouched.
  */
-const char *ddcci_find_capstr_item(const char * capabilities,
-				   const char * __restrict tag,
+const char *ddcci_find_capstr_item(const char *capabilities,
+				   const char *__restrict tag,
 				   size_t *length)
 {
 	const char *src = capabilities, *ptr;
@@ -1348,45 +1312,44 @@ const char *ddcci_find_capstr_item(const char * capabilities,
 	int taglen = strnlen(tag, 1024);
 
 	/* Check length of requested tag */
-	if (unlikely(taglen <= 0 || taglen > 1023))
+	if (taglen <= 0 || taglen > 1023)
 		return ERR_PTR(-EINVAL);
 
 	/* Find tag */
-	while (src && (strncmp(src+1, tag, taglen) != 0 || src[1+taglen] != '('))
-		src = ddcci_capstr_tok(src+1, -1);
+	while (src && (strncmp(src + 1, tag, taglen) != 0 || src[1 + taglen] != '('))
+		src = ddcci_capstr_tok(src + 1, -1);
 	if (!src || src[0] == '\0')
 		return ERR_PTR(-ENOENT);
 
 	/* Locate end of value */
-	src += taglen+2;
+	src += taglen + 2;
 	ptr = ddcci_capstr_tok(src, 0);
-	if (unlikely(!ptr))
+	if (!ptr)
 		return ERR_PTR(-EOVERFLOW);
 
 	/* Check length of tag data */
 	len = ptr-src;
-	if (unlikely(len < 0 || len > 65535))
+	if (len < 0 || len > 65535)
 		return ERR_PTR(-EMSGSIZE);
 
 	/* Return pointer and length */
-	if (likely(length != NULL))
+	if (length != NULL)
 		*length = (size_t)len;
 	return src;
 }
-EXPORT_SYMBOL(ddcci_find_capstr_item);
+EXPORT_SYMBOL_GPL(ddcci_find_capstr_item);
 
 /* Search the capability string for a tag and copy the value to dest */
 static int ddcci_cpy_capstr_item(char *dest, const char *src,
-				  const char * __restrict tag, size_t maxlen)
+				  const char *__restrict tag, size_t maxlen)
 {
 	const char *ptr;
 	size_t len;
 
 	/* Find tag */
 	ptr = ddcci_find_capstr_item(src, tag, &len);
-	if (IS_ERR(ptr)) {
+	if (IS_ERR(ptr))
 		return PTR_ERR(ptr);
-	}
 
 	/* Copy value */
 	memcpy(dest, ptr, min(len, maxlen));
@@ -1467,7 +1430,7 @@ static int ddcci_detect_device(struct i2c_client *client, unsigned char addr,
 	struct ddcci_bus_drv_data *drv_data = i2c_get_clientdata(client);
 	struct ddcci_device *device = NULL;
 
-	down(&drv_data->sem);
+	mutex_lock(&drv_data->mut);
 
 	/* Allocate buffer big enough for any capability string */
 	buffer = kmalloc(16384, GFP_KERNEL);
@@ -1506,8 +1469,7 @@ static int ddcci_detect_device(struct i2c_client *client, unsigned char addr,
 		device->flags = DDCCI_FLAG_DEPENDENT | DDCCI_FLAG_EXTERNAL;
 		ret = dev_set_name(&device->dev, "ddcci%de%02x", client->adapter->nr, addr);
 	} else {
-		/* Dependent device of external dependent device
-		   Just in case something like this exists */
+		/* Dependent device of external dependent device Just in case something like this exists */
 		device->dev.type = &ddcci_dependent_type;
 		device->flags = DDCCI_FLAG_DEPENDENT | DDCCI_FLAG_EXTERNAL;
 		ret = dev_set_name(&device->dev, "ddcci%de%02x%02x", client->adapter->nr, outer_addr, addr);
@@ -1519,11 +1481,10 @@ static int ddcci_detect_device(struct i2c_client *client, unsigned char addr,
 	/* Read identification and check for quirks */
 	ret = ddcci_identify_device(client, addr, buffer, 29);
 	if (ret < 0) {
-		if (!dependent && (ret == -EBADMSG || ret == -EMSGSIZE)) {
+		if (!dependent && (ret == -EBADMSG || ret == -EMSGSIZE))
 			dev_warn(&device->dev, "DDC/CI main device sent broken response on identification. Trying to detect solely based on capability information.\n");
-		} else {
+		else
 			goto err_free;
-		}
 	}
 
 	if (ret == 29 && buffer[0] == DDCCI_REPLY_ID) {
@@ -1535,26 +1496,28 @@ static int ddcci_detect_device(struct i2c_client *client, unsigned char addr,
 	/* Read capabilities */
 	ret = ddcci_get_caps(client, addr, buffer, 16384);
 	if (ret > 0) {
-		/* Fixup unparenthesized capability strings, but only if the first
-		   character is an ascii lower case letter.
-		   This should still allow an early exit for completely garbled
-		   data but helps detecting devices where only the parentheses are
-		   missing, as the second char must be the first character of a
-		   keyword. */
+		/*
+		 *	Fixup unparenthesized capability strings, but only if the first
+		 *	character is an ascii lower case letter.
+		 *	This should still allow an early exit for completely garbled
+		 *	data but helps detecting devices where only the parentheses are
+		 *	missing, as the second char must be the first character of a
+		 *	keyword.
+		 */
 		if (ret > 2 && buffer[0] >= 'a' && buffer[0] <= 'z') {
 			dev_err(&device->dev, "DDC/CI device quirk detected: unparenthesized capability string\n");
-			device->capabilities = kzalloc(ret+3, GFP_KERNEL);
+			device->capabilities = kzalloc(ret + 3, GFP_KERNEL);
 			if (!device->capabilities) {
 				ret = -ENOMEM;
 				goto err_free;
 			}
-			device->capabilities_len = ret+2;
+			device->capabilities_len = ret + 2;
 			memcpy(&(device->capabilities[1]), buffer, ret);
 			device->capabilities[0] = '(';
-			device->capabilities[ret+1] = ')';
+			device->capabilities[ret + 1] = ')';
 		} else {
 			/* Standard case: simply copy the received string */
-			device->capabilities = kzalloc(ret+1, GFP_KERNEL);
+			device->capabilities = kzalloc(ret + 1, GFP_KERNEL);
 			if (!device->capabilities) {
 				ret = -ENOMEM;
 				goto err_free;
@@ -1581,14 +1544,14 @@ static int ddcci_detect_device(struct i2c_client *client, unsigned char addr,
 	}
 
 	/* Setup chardev */
-	down(&core_lock);
+	mutex_lock(&core_lock);
 	ret = ddcci_setup_char_device(device);
-	up(&core_lock);
+	mutex_unlock(&core_lock);
 	if (ret)
 		goto err_free;
 
-	/* Release semaphore and add device to the tree */
-	up(&drv_data->sem);
+	/* Release mutex and add device to the tree */
+	mutex_unlock(&drv_data->mut);
 	pr_debug("found device at %d:%02x:%02x\n", client->adapter->nr, outer_addr, addr);
 	ret = device_add(&device->dev);
 	if (ret)
@@ -1598,7 +1561,7 @@ static int ddcci_detect_device(struct i2c_client *client, unsigned char addr,
 err_free:
 	put_device(&device->dev);
 err_end:
-	up(&drv_data->sem);
+	mutex_unlock(&drv_data->mut);
 end:
 	kfree(buffer);
 	return ret;
@@ -1683,7 +1646,7 @@ static int ddcci_probe(struct i2c_client *client, const struct i2c_device_id *id
 	if (!drv_data)
 		return -ENOMEM;
 	drv_data->i2c_dev = client;
-	sema_init(&drv_data->sem, 1);
+	mutex_init(&drv_data->mut);
 
 	/* Set i2c client data */
 	i2c_set_clientdata(client, drv_data);
@@ -1750,6 +1713,7 @@ static int ddcci_remove_helper(struct device *dev, const void *p)
 #else
 static int ddcci_remove_helper(struct device *dev, void *p)
 #endif
+
 {
 	struct ddcci_device *device;
 
@@ -1759,6 +1723,7 @@ static int ddcci_remove_helper(struct device *dev, void *p)
 
 	if (!p || (dev->parent == p)) {
 		device->flags |= DDCCI_FLAG_REMOVED;
+		/* Memory Barrier */
 		wmb();
 		return 1;
 	}
@@ -1772,7 +1737,7 @@ static int ddcci_remove(struct i2c_client *client)
 	struct ddcci_bus_drv_data *drv_data = i2c_get_clientdata(client);
 	struct device *dev;
 
-	down(&drv_data->sem);
+	mutex_lock(&drv_data->mut);
 	while (1) {
 		dev = bus_find_device(&ddcci_bus_type, NULL, client,
 				      ddcci_remove_helper);
@@ -1781,7 +1746,7 @@ static int ddcci_remove(struct i2c_client *client)
 		device_unregister(dev);
 		put_device(dev);
 	}
-	up(&drv_data->sem);
+	mutex_unlock(&drv_data->mut);
 	return 0;
 }
 
@@ -1841,7 +1806,7 @@ static int __init ddcci_module_init(void)
 		goto err_chrdevreg;
 	}
 	ddcci_cdev_next = ddcci_cdev_first;
-	ddcci_cdev_end = MKDEV(MAJOR(ddcci_cdev_first), MINOR(ddcci_cdev_first)+128);
+	ddcci_cdev_end = MKDEV(MAJOR(ddcci_cdev_first), MINOR(ddcci_cdev_first) + 128);
 
 	/* Register bus */
 	ret = bus_register(&ddcci_bus_type);
@@ -1900,7 +1865,8 @@ module_param_array(autoprobe_addrs, ushort, &autoprobe_addr_count, S_IRUGO|S_IWU
 MODULE_PARM_DESC(autoprobe_addrs, "internal dependent device addresses to autoprobe");
 
 /* Module description */
-MODULE_AUTHOR("Christoph Grenz");
+MODULE_AUTHOR("Christoph Grenz <webmaster@grenz-bonn.de>");
 MODULE_DESCRIPTION("DDC/CI bus driver");
 MODULE_VERSION("0.4.3");
 MODULE_LICENSE("GPL");
+
